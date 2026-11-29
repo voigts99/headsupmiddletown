@@ -12,6 +12,7 @@ Phase 1
 - **/api/sky**: aircraft within ~15 nm. OpenSky (if keys are set), then airplanes.live, adsb.fi, adsb.lol. Helicopters and planes under 2,000 ft are flagged.
 - **/api/train**: Frogtown Crossing status from TomTom road speed on N. Broad St.
 - **/api/alerts**: active National Weather Service alerts for Middletown.
+- **/api/wind**: current sustained wind and gust from the nearest NWS observation station, plus the peak forecast gust for the rest of today (NWS hourly forecast, falling back to the gridpoint gust series). Page shows it in the weather tile, posts to the feed at 30+ mph gusts, and pins a heads-up at 40+ mph or during a Wind Advisory / High Wind Warning.
 
 Phase 2
 - **/api/roads**: DelDOT closures, crashes, hazards and work zones within ~8 miles (box around Middletown, Odessa, Townsend, Summit Bridge).
@@ -29,7 +30,7 @@ Phase 2
 - Secret `SOCRATA_APP_TOKEN` (optional; free from data.delaware.gov, raises the open-data rate limit)
 
 ## Notes
-- Edge cache: sky 15 s, train 60 s, roads 2 min, alerts 2 min, business licenses 6 h.
+- Edge cache: sky 15 s, train 60 s, roads 2 min, alerts 2 min, wind 15 min, business licenses 6 h.
 - Parsers for the Phase 2 feeds accept several field-name layouts (plain JSON, ArcGIS, GeoJSON), so a renamed column falls back instead of breaking the page.
 - Some police/government aircraft don't broadcast, so not every helicopter will appear.
 - Train status rule: "likely blocked" when speed < 40% of normal or travel time > 3× normal; "slow" under 75% of normal.
