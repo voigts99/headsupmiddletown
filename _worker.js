@@ -534,6 +534,85 @@ async function projectsHandler(ctx) {
   return json({ count: items.length, items: items.slice(0, 60), checked: Date.now(), tried }, 200, 3600);
 }
 
+// ---------- GET /api/wind — current wind + today's peak forecast gust, from the National Weather Service ----------
+// Middletown is windy. Current reading comes from the nearest NWS observation station; the peak gust from the
+// hourly forecast (falls back to the raw gridpoint gust series, since hourly periods often leave windGust empty).
+const NWS_HEADERS = { 'user-agent': 'HeadsUpMiddletown/0.1 (headsupmiddletown.pages.dev)', accept: 'application/geo+json' };
+const TZ = 'America/New_York';
+const toMph = q => {
+  if (!q || q.value == null || !isFinite(q.value)) return null;
+  const u = String(q.unitCode || '');
+  const v = /m_s-1/.test(u) ? q.value * 2.23694 : /km_h-1/.test(u) ? q.value * 0.621371 : /\[kn_i\]|kt/.test(u) ? q.value * 1.15078 : q.value;
+  return Math.round(v);
+};
+const mphMax = s => { const n = String(s || '').match(/\d+/g); return n ? Math.max(...n.map(Number)) : null; };
+const localDay = t => new Date(t).toLocaleDateString('en-CA', { timeZone: TZ });
+async function nwsJson(ctx, key, url, ttl) {
+  const r = await cachedFetch(ctx, 'https://cache.local/wind-' + key, url, { headers: NWS_HEADERS }, ttl);
+  if (!r.ok) throw new Error(key + ' ' + r.status);
+  return r.json();
+}
+// "2026-11-29T14:00:00+00:00/PT3H" -> [startMs, endMs]
+function isoSpan(v) {
+  const [a, d] = String(v || '').split('/');
+  const s = Date.parse(a);
+  const m = String(d || '').match(/P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?/) || [];
+  return [s, s + ((+m[1] || 0) * 24 + (+m[2] || 0)) * 3600e3 + (+m[3] || 0) * 6e4];
+}
+async function windHandler(ctx) {
+  let point;
+  try { point = (await nwsJson(ctx, 'point', `https://api.weather.gov/points/${CENTER.lat},${CENTER.lon}`, 86400)).properties || {}; }
+  catch (e) { return json({ error: 'source_unavailable' }, 502, 60); }
+  const now = Date.now(), today = localDay(now), out = { now: null, today: null, checked: now, source: 'National Weather Service' };
+
+  // Current conditions from the nearest station that has a fresh wind reading.
+  const nowP = (async () => {
+    const st = await nwsJson(ctx, 'stations', point.observationStations, 86400);
+    for (const f of (st.features || []).slice(0, 3)) {
+      const id = f.properties?.stationIdentifier;
+      if (!id) continue;
+      try {
+        const o = (await nwsJson(ctx, 'obs-' + id, `https://api.weather.gov/stations/${id}/observations/latest`, 900)).properties || {};
+        const sustained = toMph(o.windSpeed), time = Date.parse(o.timestamp);
+        if (sustained == null || !time || now - time > 3 * 3600e3) continue;
+        out.now = { sustained, gust: toMph(o.windGust), dir: o.windDirection?.value ?? null, station: id, stationName: f.properties?.name || id, time };
+        return;
+      } catch (e) { /* try the next station */ }
+    }
+  })().catch(() => {});
+
+  // Rest of today's forecast (or the next 12 hours late at night).
+  const fcP = (async () => {
+    const h = await nwsJson(ctx, 'hourly', point.forecastHourly, 900);
+    let periods = (h.properties?.periods || []).filter(p => Date.parse(p.endTime) > now);
+    const rest = periods.filter(p => localDay(Date.parse(p.startTime)) === today);
+    periods = rest.length >= 3 ? rest : periods.slice(0, 12);
+    if (!periods.length) return;
+    const end = Date.parse(periods[periods.length - 1].endTime);
+    let peak = null, gustAt = null, sustained = 0;
+    for (const p of periods) {
+      const s = mphMax(p.windSpeed) || 0, g = p.windGust ? (typeof p.windGust === 'object' ? toMph(p.windGust) : mphMax(p.windGust)) : null;
+      if (s > sustained) sustained = s;
+      if (g != null && (peak == null || g > peak)) { peak = g; gustAt = Date.parse(p.startTime); }
+    }
+    if (peak == null && point.forecastGridData) { // hourly periods usually omit gusts; use the raw gridpoint series
+      try {
+        const g = await nwsJson(ctx, 'grid', point.forecastGridData, 900);
+        for (const v of (g.properties?.windGust?.values || [])) {
+          const [s, e] = isoSpan(v.validTime), mph = toMph({ value: v.value, unitCode: g.properties.windGust.uom });
+          if (mph == null || e <= now || s >= end) continue;
+          if (peak == null || mph > peak) { peak = mph; gustAt = Math.max(s, now); }
+        }
+      } catch (e) { /* sustained only */ }
+    }
+    out.today = { gust: peak, gustAt, sustained, through: end, label: rest.length >= 3 ? 'today' : 'next 12 hours' };
+  })().catch(() => {});
+
+  await Promise.all([nowP, fcP]);
+  if (!out.now && !out.today) return json({ error: 'source_unavailable' }, 502, 60);
+  return json(out, 200, 900);
+}
+
 // ---------- GET /api/sources — diagnostics: what each Phase 2 upstream actually returns ----------
 // GET /api/iss — latest orbit data (TLE) for the International Space Station, from CelesTrak.
 // The browser works out tonight's visible passes over Middletown from it.
@@ -636,6 +715,7 @@ export default {
       if (pathname === '/api/projects') return await projectsHandler(c);
       if (pathname === '/api/iss') return await issHandler(c);
       if (pathname === '/api/feed') return await feedHandler(c);
+      if (pathname === '/api/wind') return await windHandler(c);
       if (pathname === '/api/sources') return await sourcesHandler();
       if (pathname === '/api/check') return json({ tomtom_key: !!env.TOMTOM_API_KEY, opensky_id: !!env.OPENSKY_CLIENT_ID, opensky_secret: !!env.OPENSKY_CLIENT_SECRET, socrata_token: !!env.SOCRATA_APP_TOKEN }, 200, 0);
     } catch (e) {

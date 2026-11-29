@@ -212,18 +212,41 @@ const cap=s=>String(s||'').toLowerCase().replace(/(^|[\s(])\S/g,m=>m.toUpperCase
 const WORD=['None','One','Two','Three','Four','Five','Six','Seven','Eight','Nine','Ten'];
 const word=n=>n<WORD.length?WORD[n]:String(n);
 
-const data={train:null,alerts:null,roads:null,business:null,urgent:null,projects:null,feed:null};
+const data={train:null,alerts:null,roads:null,business:null,urgent:null,projects:null,feed:null,wind:null};
 const lastVisit=store.get('hu_last',0);
 let open=null, seeAll=false, showAllPins=false, goingOpen=false, lastLoad=0;
 const dismissed=new Set(store.get('hu_dismissed',[]));
 const isNew=t=>lastVisit&&t&&t>lastVisit;
 
+// ---------- Wind (Middletown is windy) ----------
+const WIND_ALERT=/Wind Advisory|High Wind|Extreme Wind|Gale/i;
+const FCST='https://forecast.weather.gov/MapClick.php?lat=39.449&lon=-75.716';
+function whenPhrase(t){
+  if(!t||t-Date.now()<3600e3) return 'right now';
+  const d=new Date(t), h=d.getHours(), tmr=d.toDateString()!==new Date().toDateString();
+  if(tmr) return h<5?'overnight':h<12?'tomorrow morning':'tomorrow';
+  return h<12?'this morning':h<17?'this afternoon':h<21?'this evening':'tonight';
+}
+function wind(){
+  const w=data.wind, alert=(data.alerts?.alerts||[]).find(a=>WIND_ALERT.test(a.event||''));
+  if(!w&&!alert) return null;
+  const nowG=w?.now?.gust||0, fc=w?.today?.gust||0, peak=Math.max(nowG,fc);
+  const when=nowG>=fc?'right now':whenPhrase(w?.today?.gustAt);
+  const sustained=Math.max(w?.now?.sustained||0,w?.today?.sustained||0);
+  const level=peak>=40||/High Wind|Extreme Wind/i.test(alert?.event||'')?'high':peak>=30||alert?'gusty':peak>=20?'breezy':'calm';
+  const tip=level==='high'?'bring in the trash cans and anything loose in the yard':level==='gusty'?'secure the trash cans':'';
+  const line=peak?`${peak} mph gusts ${when}${tip?' — '+tip:''}.`:sustained?`Wind around ${sustained} mph.`:'';
+  return {w,alert,peak,when,sustained,level,tip,line,day:new Date().toLocaleDateString('en-CA')};
+}
+
 // ---------- Pinned announcements ----------
 function pinItems(){
-  const out=[];
+  const out=[], W=wind();
   for(const u of (data.urgent?.items||[])) out.push({id:u.link,t:u.title,link:u.link,src:u.source,time:u.time});
-  for(const a of (data.alerts?.alerts||[])) if(/Warning|Emergency/i.test(a.event||'')||/Severe|Extreme/.test(a.severity||''))
-    out.push({id:a.id,t:a.headline||a.event,link:'https://forecast.weather.gov/MapClick.php?lat=39.449&lon=-75.716',src:'National Weather Service',time:Date.parse(a.onset)||Date.now()});
+  if(W&&(W.level==='high'||W.alert))
+    out.push({id:'wind-'+W.day+'-'+(W.alert?.event||'high'),t:W.alert?`${W.alert.event}${W.peak?': '+W.line:'. Secure the trash cans and anything loose.'}`:`Very windy: ${W.line}`,link:FCST,src:W.alert?'National Weather Service':'HeadsUp · NWS forecast',time:Date.parse(W.alert?.onset)||W.w?.checked||Date.now()});
+  for(const a of (data.alerts?.alerts||[])) if(!WIND_ALERT.test(a.event||'')&&(/Warning|Emergency/i.test(a.event||'')||/Severe|Extreme/.test(a.severity||'')))
+    out.push({id:a.id,t:a.headline||a.event,link:FCST,src:'National Weather Service',time:Date.parse(a.onset)||Date.now()});
   for(const r of (data.roads?.items||[])) if(r.kind==='crash'&&Date.now()-r.time<6*3600e3)
     out.push({id:r.id,t:'Crash: '+cap(r.where),link:`https://deldot.gov/map/?lat=${r.lat}&lon=${r.lon}`,src:'DelDOT',time:r.time});
   return out.filter(x=>!dismissed.has(x.id)).sort((a,b)=>b.time-a.time);
@@ -261,6 +284,7 @@ function renderHero(L){
   else if(t&&(t.status==='likely_blocked'||t.status==='closed')) head='Train looks like it\'s blocking Frogtown Crossing.';
   else if(L.crashes.length) head=`Crash slowing things down near town.`;
   else if(L.warn.length) head=`${L.warn[0].event} today.`;
+  else if(['gusty','high'].includes(wind()?.level)) head=`Windy ${partOfDay()} in Middletown.`;
   else head=`Quiet ${partOfDay()} in Middletown.`;
   const bits=[];
   if(t) bits.push(t.status==='clear'?'the train crossing\'s clear':t.status==='slow'?'Broad St is moving slow by the tracks':'Broad St is backed up at the tracks');
@@ -296,12 +320,30 @@ function tiles(L){
   const T={
     train:t?{q:'Is the train blocking?',cls:{clear:'ok',slow:'warn',likely_blocked:'bad',closed:'bad'}[t.status]||'',a:{clear:'Nope.',slow:'Maybe.',likely_blocked:'Probably!',closed:'Road closed.'}[t.status]||'Not sure.',s:{clear:`Broad St moving at ${t.currentSpeed} mph`,slow:`Broad St slow: ${t.currentSpeed} mph (usually ${t.freeFlowSpeed})`,likely_blocked:`Broad St crawling: ${t.currentSpeed} mph`,closed:'Broad St closed at the tracks'}[t.status]||''}:{q:'Is the train blocking?',a:'…'},
     traffic:r?{q:'How\'s traffic?',cls:L.crashes.length?'bad':L.jams.length?'warn':'ok',a:L.crashes.length?`${word(L.crashes.length)} crash${L.crashes.length>1?'es':''}.`:L.jams.length?'Some delays.':'Smooth.',s:L.crashes.length||L.jams.length?'Tap to see where':'No reported delays'}:{q:'How\'s traffic?',a:'…'},
-    weather:a?{q:'Any weather alerts?',cls:L.warn.length?(L.warn.some(x=>/Warning/.test(x.event))?'bad':'warn'):'ok',a:L.warn.length?(L.warn.length===1?'One.':word(L.warn.length)+'.'):'None.',s:L.warn.length?L.warn[0].event:'All calm out there'}:{q:'Any weather alerts?',a:'…'},
+    weather:weatherTile(L,a),
     school:{q:'School buses out?',...schoolNow()},
     roads:r?{q:'Any roads closed?',cls:L.closures.length?'warn':'ok',a:L.closures.length?word(L.closures.length)+'.':'Nope.',s:L.closures.length?L.closures.slice(0,2).map(x=>cap(x.where).split(/ (?:at|between|from) /i)[0].replace(/\s*(north|south|east|west)bound(\/(north|south|east|west)bound)?/ig,'').trim()).join(' · '):'Everything\'s open nearby'}:{q:'Any roads closed?',a:'…'},
   };
   const newIn={school:false,train:false,traffic:L.crashes.some(x=>isNew(x.time)),weather:L.warn.some(x=>isNew(Date.parse(x.onset))),roads:L.closures.some(x=>isNew(x.time))};
   return {T,newIn};
+}
+function weatherTile(L,a){
+  const W=wind(), q='Weather & wind?';
+  if(!a&&!W) return {q,a:'…'};
+  const alertCls=L.warn.some(x=>/Warning/.test(x.event))?'bad':'warn';
+  if(L.warn.length&&!(W&&W.alert&&L.warn.length===1)) // a non-wind alert leads; wind rides along in the small print
+    return {q,cls:alertCls,a:L.warn.length===1?'One alert.':word(L.warn.length)+' alerts.',s:L.warn[0].event+(W&&W.level!=='calm'&&W.peak?` · ${W.peak} mph gusts ${W.when}`:'')};
+  if(W&&(W.level==='high'||W.level==='gusty')) return {q,cls:W.level==='high'?'bad':'warn',a:W.level==='high'?'Very windy.':'Gusty.',s:W.alert?`${W.alert.event}. ${W.line}`.trim():W.line};
+  if(W&&W.level==='breezy') return {q,cls:'ok',a:'Breezy.',s:'No alerts · '+W.line.replace(/\.$/,'')};
+  return {q,cls:'ok',a:'All calm.',s:'No alerts'+(W?.sustained?` · wind ${W.sustained} mph`:'')};
+}
+function windDetail(){
+  const W=wind(); if(!W?.w) return '';
+  const n=W.w.now, t=W.w.today, dirs=['N','NE','E','SE','S','SW','W','NW'], dir=d=>d==null?'':' from the '+dirs[Math.round(d/45)%8];
+  const li=[];
+  if(n) li.push(`<li>Right now: ${n.sustained} mph${dir(n.dir)}${n.gust?`, gusting to ${n.gust}`:''}<small>${esc(n.stationName)} · ${fmtTime(n.time)}</small></li>`);
+  if(t) li.push(`<li>${t.gust?`Peak gust ${t.label}: ${t.gust} mph ${esc(whenPhrase(t.gustAt))}`:`Wind up to ${t.sustained} mph ${t.label}`}<small>Forecast through ${fmtTime(t.through)}${W.tip?' · '+esc(W.tip.replace(/^./,c=>c.toUpperCase())):''}</small></li>`);
+  return li.length?`<h3>Wind</h3><ul>${li.join('')}</ul>`:'';
 }
 function detail(key,L){
   const lim=a=>seeAll?a:a.slice(0,3), more=a=>a.length>3&&!seeAll?`<button class="link" data-seeall="1">See all ${a.length}</button>`:'';
@@ -310,7 +352,7 @@ function detail(key,L){
     <ul><li>N. Broad St by the tracks is moving at ${t.currentSpeed} mph (usually ${t.freeFlowSpeed})<small>Takes ${t.travelTime} s to get through (usually ${t.normalTravelTime} s) · checked ${fmtTime(t.checked)}</small></li>
     <li>Slow doesn't always mean a train. A backup or a red light looks the same.<small>Town code: a train may not block a Middletown street for more than 5 minutes.</small></li></ul><div class="src">Road speed from TomTom</div>`:'';
   if(key==='traffic'){const a=[...L.crashes,...L.jams];return `<h3>${a.length?'Reported delays':'Traffic is moving'}</h3>${a.length?`<ul>${lim(a).map(x=>`<li>${esc(cap(x.where))}<small>${esc(x.type)} · ${ago(x.time)}</small></li>`).join('')}</ul>${more(a)}`:'<ul><li>No crashes or official delays reported near Middletown.<small>Open the map for live red, yellow and green traffic.</small></li></ul>'}<div class="src">DelDOT advisories · live colors on the map</div>`;}
-  if(key==='weather') return L.warn.length?`<h3>Weather alerts</h3><ul>${L.warn.map(x=>`<li>${esc(x.headline||x.event)}<small>${x.ends?'Until '+esc(new Date(x.ends).toLocaleString([],{weekday:'short',hour:'numeric',minute:'2-digit'})):''}</small></li>`).join('')}</ul><div class="src">National Weather Service</div>`:'<h3>No weather alerts</h3><ul><li>Nothing active for Middletown right now.</li></ul><div class="src">National Weather Service</div>';
+  if(key==='weather') return (L.warn.length?`<h3>Weather alerts</h3><ul>${L.warn.map(x=>`<li>${esc(x.headline||x.event)}<small>${x.ends?'Until '+esc(new Date(x.ends).toLocaleString([],{weekday:'short',hour:'numeric',minute:'2-digit'})):''}</small></li>`).join('')}</ul>`:'<h3>No weather alerts</h3><ul><li>Nothing active for Middletown right now.</li></ul>')+windDetail()+'<div class="src">National Weather Service</div>';
   if(key==='school') return `<h3>School bell times, 2026–27</h3><table class="sched"><tr><th>Schools</th><th>Morning bell</th><th>Let out</th></tr>
     <tr><td>Middle schools</td><td>7:30am</td><td>2:10pm</td></tr><tr><td>High schools</td><td>8:20am</td><td>3:00pm</td></tr>
     <tr><td>Elementary &amp; ECC</td><td>9:10am</td><td>3:50pm</td></tr><tr><td>Preschool AM / PM</td><td>9:10am / 12:55pm</td><td>11:40am / 3:10pm</td></tr></table>
@@ -422,7 +464,13 @@ function townPosts(L){
   for(const x of L.crashes) out.push({id:x.id,kind:'town',icon:'🚗',source:'DelDOT',time:x.time,title:'Crash reported: '+cap(x.where)+'.',link:`https://deldot.gov/map/?lat=${x.lat}&lon=${x.lon}`});
   for(const x of L.jams) out.push({id:x.id,kind:'town',icon:'🚦',source:'DelDOT',time:x.time,title:(x.type?x.type+': ':'')+cap(x.where)+'.'});
   for(const x of L.closures) out.push({id:x.id,kind:'town',icon:'🚧',source:'DelDOT',time:x.time,title:'Road closed: '+cap(x.where)+'.',link:`https://deldot.gov/map/?lat=${x.lat}&lon=${x.lon}`});
-  for(const x of L.warn) out.push({id:x.id,kind:'town',icon:'⛈️',source:'National Weather Service',time:Date.parse(x.onset)||now,title:(x.headline||x.event)+'.'});
+  const W=wind();
+  if(W&&W.peak>=30){
+    const live=(W.w?.now?.gust||0)>=30;
+    out.push({id:'wind-'+W.day,kind:'town',live,icon:'💨',source:'HeadsUp',time:live?W.w.now.time:(W.w?.checked||now),
+      title:live?`Gusts hitting ${W.w.now.gust} mph right now. ${W.level==='high'?'Bring in the trash cans and anything loose in the yard.':'Secure the trash cans.'}`:`Windy one: ${W.line.replace(/^./,c=>c.toUpperCase())}`});
+  }
+  for(const x of L.warn) out.push({id:x.id,kind:'town',icon:WIND_ALERT.test(x.event||'')?'💨':'⛈️',source:'National Weather Service',time:Date.parse(x.onset)||now,title:(x.headline||x.event)+'.'});
   for(const x of L.proj) if(x.date&&now-x.date<mo) out.push({id:'p'+x.title,kind:'town',icon:'🏗️',source:'County filings',time:x.date,title:`New plans filed: ${x.title}${x.what?' ('+clip(x.what,80)+')':''}.`,link:x.link});
   for(const x of L.stores) if(x.name&&x.licensed&&now-x.licensed<mo) out.push({id:'b'+x.name,kind:'town',icon:'🏪',source:'State business licenses',time:x.licensed,title:`Newly licensed: ${x.name}${x.category?' · '+cap(x.category):''}.`});
   // today's school bus waves that have already happened
@@ -499,7 +547,7 @@ function tick(){
   $('updated').textContent=s<60?`Updated ${s<5?'just now':s+' seconds ago'}`:`Updated ${ago(lastLoad)}`;
 }
 async function load(name){try{const r=await fetch('/api/'+name,{cache:'no-store'});if(r.ok){data[name]=await r.json();lastLoad=Date.now()}}catch(e){}render();tick()}
-const every={train:240000,alerts:300000,roads:180000,business:3600000,urgent:180000,projects:3600000,feed:300000};
+const every={train:240000,alerts:300000,roads:180000,business:3600000,urgent:180000,projects:3600000,feed:300000,wind:900000};
 for(const [k,ms] of Object.entries(every)){load(k);setInterval(()=>{if(!document.hidden)load(k)},ms)}
 setInterval(tick,5000);
 renderSky();
